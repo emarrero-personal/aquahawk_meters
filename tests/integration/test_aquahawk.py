@@ -681,3 +681,80 @@ async def test_account_today_follows_delayed_observation(hass, client):
     client.get_usage_window.return_value = Usage(True, "success", 0, [])
     assert await coordinator._account_today(now) is None
     await coordinator.async_shutdown()
+
+
+@pytest.mark.parametrize("scope", ["meter", "account"])
+@pytest.mark.parametrize(
+    "zone_name,zone",
+    [
+        ("America/New_York", timezone(timedelta(hours=-5))),
+        ("Invalid/Timezone", None),
+    ],
+)
+async def test_provider_timezone_lookup(hass, client, scope, zone_name, zone):
+    """Resolve provider timezones asynchronously and reject unknown names."""
+    start = datetime(2026, 12, 21, 2, tzinfo=timezone.utc)
+    end = start + timedelta(hours=1)
+    day_start = datetime(2026, 12, 20, 5, tzinfo=timezone.utc)
+    hourly = Usage(
+        True,
+        "success",
+        1,
+        [
+            Interval(
+                interval=IntervalType.ONE_HOUR,
+                timezone=zone_name,
+                timestamp=start.isoformat(),
+                start_time=start,
+                end_time=end,
+                msec=3600000,
+                water_use=WaterUsage(gallons=8),
+            )
+        ],
+    )
+    daily = Usage(
+        True,
+        "success",
+        1,
+        [
+            Interval(
+                interval=IntervalType.ONE_DAY,
+                timezone=zone_name,
+                timestamp=day_start.isoformat(),
+                start_time=day_start,
+                end_time=day_start + timedelta(days=1),
+                msec=86400000,
+                water_use=WaterUsage(gallons=64),
+            )
+        ],
+    )
+    entry = MockConfigEntry(domain=DOMAIN, data=CONFIG)
+    entry.add_to_hass(hass)
+    coordinator = AquaHawkCoordinator(hass, entry, client, Mock())
+    client.get_usage_window.side_effect = [hourly, daily]
+    with patch(
+        "custom_components.aquahawk_meters.coordinator.dt_util.async_get_time_zone",
+        new=AsyncMock(return_value=zone),
+    ) as lookup:
+        if scope == "meter":
+            refresh = coordinator._meter_data(Meter("METER-01", "Water"), end)
+        else:
+            refresh = coordinator._account_today(end)
+        if zone is None:
+            with pytest.raises(ValueError, match="Unknown provider timezone"):
+                await refresh
+            client.get_usage_window.assert_awaited_once()
+        else:
+            result = await refresh
+            if scope == "meter":
+                assert result["daily"] == 64
+                assert result["usage_as_of"].tzinfo is zone
+            else:
+                assert result == 64
+                assert client.get_usage_window.call_args_list[1].args == (
+                    day_start,
+                    end,
+                    IntervalType.ONE_DAY,
+                )
+        lookup.assert_awaited_once_with(zone_name)
+    await coordinator.async_shutdown()
