@@ -9,12 +9,12 @@ from calendar import monthrange
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import aiohttp
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .aquahawk_client import AquaHawkClient, AuthenticationError
 from .aquahawk_client.client import ResponseError
@@ -198,7 +198,9 @@ class AquaHawkCoordinator(DataUpdateCoordinator[AccountData]):
             zones = {row.timezone for row in hourly.timeseries}
             if hourly.timeseries and len(zones) != 1:
                 raise ValueError("Missing or inconsistent provider timezone")
-            zone = ZoneInfo(zones.pop()) if zones else None
+            zone = await dt_util.async_get_time_zone(zones.pop()) if zones else None
+            if hourly.timeseries and zone is None:
+                raise ValueError("Unknown provider timezone")
             reading = await self._retain_reading(meter, latest_reading(hourly), now)
             values = {
                 "reading": reading.gallons if reading else None,
@@ -277,7 +279,10 @@ class AquaHawkCoordinator(DataUpdateCoordinator[AccountData]):
         zones = {row.timezone for row in rows}
         if len(zones) != 1:
             raise ValueError("Inconsistent provider timezone")
-        as_of = latest.start_time.astimezone(ZoneInfo(zones.pop()))
+        zone = await dt_util.async_get_time_zone(zones.pop())
+        if zone is None:
+            raise ValueError("Unknown provider timezone")
+        as_of = latest.start_time.astimezone(zone)
         end = latest.end_time.astimezone(timezone.utc)
         day_start = calendar_start(as_of, "day")
         daily = await self.client.get_usage_window(day_start, end, IntervalType.ONE_DAY)
